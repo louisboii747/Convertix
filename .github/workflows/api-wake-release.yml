@@ -1,0 +1,116 @@
+name: Release API wake patch
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/api-wake-release.yml'
+permissions:
+  contents: read
+concurrency:
+  group: convertix-api-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: eu-west-2
+      AWS_DEFAULT_REGION: eu-west-2
+      AWS_ROLE_ARN: arn:aws:iam::537390611023:role/Convertix-API-Release
+      AWS_PAGER: ""
+      AWS_EC2_METADATA_DISABLED: 'true'
+      FUNCTION: convertix-dev-api
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install boto3 pytest
+      - name: Patch deployed baseline, test, release with rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          changed=0
+          rollback() {
+            code=$?
+            if [ "$code" != 0 ] && [ "$changed" = 1 ]; then
+              echo "Release failed; restoring previous code and environment"
+              aws lambda wait function-updated --function-name "$FUNCTION" || true
+              aws lambda update-function-code --function-name "$FUNCTION" --zip-file "fileb://$tmp/original.zip" --query CodeSha256
+              aws lambda wait function-updated --function-name "$FUNCTION"
+              aws lambda update-function-configuration --function-name "$FUNCTION" --environment "file://$tmp/original-env.json" --query LastUpdateStatus
+              aws lambda wait function-updated --function-name "$FUNCTION"
+            fi
+            rm -rf "$tmp"
+            exit "$code"
+          }
+          trap rollback EXIT
+          curl --fail --silent --show-error --retry 3 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value > "$tmp/token"
+          export AWS_WEB_IDENTITY_TOKEN_FILE="$tmp/token"
+          export AWS_ROLE_SESSION_NAME="convertix-api-${GITHUB_RUN_ID}"
+          aws lambda get-function --function-name "$FUNCTION" > "$tmp/function.json"
+          jq -e '.Configuration.CodeSha256 == "aMKYqnwqlO9Xs+9otXJhYfqhA8EKqXVOjkm1dwjBZdU=" and .Configuration.Timeout == 25' "$tmp/function.json" >/dev/null
+          jq '.Configuration.Environment | {Variables: .Variables}' "$tmp/function.json" > "$tmp/original-env.json"
+          jq '.Variables += {"WORKER_ECS_CLUSTER":"convertix-dev","WORKER_ECS_SERVICE":"convertix-dev-worker"}' "$tmp/original-env.json" > "$tmp/new-env.json"
+          curl --fail --silent --show-error "$(jq -er .Code.Location "$tmp/function.json")" -o "$tmp/original.zip"
+          mkdir "$tmp/candidate"
+          unzip -q "$tmp/original.zip" -d "$tmp/candidate"
+          python - "$tmp/candidate" <<'PY'
+          import ast, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          base = root / "lambda_base.py"
+          entry = root / "lambda_function.py"
+          proposed = pathlib.Path("services/api/lambda_base.py").read_text()
+          node = next(x for x in ast.parse(proposed).body if isinstance(x, ast.FunctionDef) and x.name == "wake_worker_after_enqueue")
+          helper = ast.get_source_segment(proposed, node)
+          assert helper
+          for path, anchor, call in (
+              (base, '        logger.info(\n            "Queued conversion %s as SQS message %s",', '        wake_worker_after_enqueue()\n\n'),
+              (entry, '    logger.info(\n        "Queued PDF merge', '    base.wake_worker_after_enqueue()\n\n'),
+          ):
+              source = path.read_text()
+              assert source.count(anchor) == 1, f"Unexpected deployed structure: {path.name}"
+              assert "wake_worker_after_enqueue" not in source
+              tree = ast.parse(source)
+              sends = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "send_message"]
+              assert len(sends) == 1, f"Unexpected enqueue paths: {path.name}"
+              source = source.replace(anchor, call + anchor, 1)
+              if path == base:
+                  marker = "def lambda_handler(event, context):"
+                  assert source.count(marker) == 1
+                  source = source.replace(marker, helper + "\n\n\n" + marker, 1)
+              ast.parse(source)
+              path.write_text(source)
+              print("Patched only wake path in", path.name)
+          PY
+          mkdir "$tmp/tests"
+          cp services/api/test_wake_worker.py "$tmp/tests/"
+          cp services/api/test_lambda_base.py services/api/test_security.py "$tmp/tests/"
+          (cd "$tmp/tests" && PYTHONPATH="$tmp/candidate" python -m pytest -q)
+          (cd "$tmp/candidate" && zip -qr "$tmp/candidate.zip" . -x '__pycache__/*' '*/__pycache__/*')
+          rev=$(jq -er .Configuration.RevisionId "$tmp/function.json")
+          aws lambda publish-version --function-name "$FUNCTION" --revision-id "$rev" --description "Before scale-to-zero API wake patch" --query Version
+          # Publishing does not change the latest code; read the current revision again.
+          rev=$(aws lambda get-function-configuration --function-name "$FUNCTION" --query RevisionId --output text)
+          aws lambda update-function-code --function-name "$FUNCTION" --revision-id "$rev" --zip-file "fileb://$tmp/candidate.zip" --query CodeSha256
+          changed=1
+          aws lambda wait function-updated --function-name "$FUNCTION"
+          rev=$(aws lambda get-function-configuration --function-name "$FUNCTION" --query RevisionId --output text)
+          aws lambda update-function-configuration --function-name "$FUNCTION" --revision-id "$rev" --environment "file://$tmp/new-env.json" --query LastUpdateStatus
+          aws lambda wait function-updated --function-name "$FUNCTION"
+          aws lambda invoke --function-name "$FUNCTION" --cli-binary-format raw-in-base64-out --payload '{"requestContext":{"http":{"method":"GET"}},"rawPath":"/health"}' "$tmp/health.json" > "$tmp/health-meta.json"
+          jq -e '.FunctionError == null' "$tmp/health-meta.json"
+          jq -e '.statusCode == 200 and (.body | fromjson | .status == "ok")' "$tmp/health.json"
+          changed=0
+          echo "API wake patch released; health check passed."
