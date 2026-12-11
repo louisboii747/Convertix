@@ -51,7 +51,7 @@ jobs:
               --tags Project=Convertix --description 'Standby queue wake reconciliation' --query FunctionArn
           fi
           aws lambda wait function-active-v2 --function-name convertix-dev-worker-reconcile
-          aws lambda put-function-concurrency --function-name convertix-dev-worker-reconcile --reserved-concurrent-executions 1
+          # Account concurrency quota cannot reserve one slot; scheduled calls are short and idempotent.
           aws lambda invoke --function-name convertix-dev-worker-reconcile --payload '{}' --cli-binary-format raw-in-base64-out "$tmp/result.json" > "$tmp/invoke.json"
           jq -e '(.FunctionError == null) and (.StatusCode == 200)' "$tmp/invoke.json"
           jq -e 'has("backlog") and has("woke")' "$tmp/result.json"
