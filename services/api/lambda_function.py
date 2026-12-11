@@ -95,6 +95,8 @@ def _handle_pdf_merge(event):
         logger.exception("Failed to queue PDF merge %s", conversion_id)
         return base.response(500, {"error": "failed_to_queue_conversion"})
 
+    base.wake_worker_after_enqueue()
+
     logger.info(
         "Queued PDF merge %s as SQS message %s with %s inputs",
         conversion_id,
