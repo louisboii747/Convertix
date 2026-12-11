@@ -1,0 +1,58 @@
+name: Deploy standby reconciler
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/reconciler-deploy.yml'
+permissions:
+  contents: read
+concurrency:
+  group: convertix-reconciler-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: eu-west-2
+      AWS_DEFAULT_REGION: eu-west-2
+      AWS_ROLE_ARN: arn:aws:iam::537390611023:role/Convertix-Reconciler-CandidateDeploy
+      AWS_PAGER: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Package and deploy separate Lambda
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          python -m py_compile infrastructure/scale-to-zero/reconcile.py
+          (cd infrastructure/scale-to-zero && zip -q "$tmp/reconcile.zip" reconcile.py)
+          curl --fail --silent --show-error --retry 3 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value > "$tmp/token"
+          export AWS_WEB_IDENTITY_TOKEN_FILE="$tmp/token"
+          export AWS_ROLE_SESSION_NAME="convertix-reconcile-${GITHUB_RUN_ID}"
+          if ! aws lambda get-function-configuration --function-name convertix-dev-worker-reconcile > "$tmp/config" 2>"$tmp/error"; then
+            grep -q ResourceNotFoundException "$tmp/error" || { cat "$tmp/error"; exit 1; }
+            aws lambda create-function --function-name convertix-dev-worker-reconcile \
+              --runtime python3.14 --handler reconcile.lambda_handler \
+              --role arn:aws:iam::537390611023:role/Convertix-Worker-Reconciler \
+              --zip-file "fileb://$tmp/reconcile.zip" --timeout 15 --memory-size 256 \
+              --environment 'Variables={QUEUE_URL=https://sqs.eu-west-2.amazonaws.com/537390611023/convertix-dev-conversion-jobs,ECS_CLUSTER=convertix-dev,ECS_SERVICE=convertix-dev-worker}' \
+              --tags Project=Convertix --description 'Standby queue wake reconciliation' --query FunctionArn
+          fi
+          aws lambda wait function-active-v2 --function-name convertix-dev-worker-reconcile
+          aws lambda put-function-concurrency --function-name convertix-dev-worker-reconcile --reserved-concurrent-executions 1
+          aws lambda invoke --function-name convertix-dev-worker-reconcile --payload '{}' --cli-binary-format raw-in-base64-out "$tmp/result.json" > "$tmp/invoke.json"
+          jq -e '(.FunctionError == null) and (.StatusCode == 200)' "$tmp/invoke.json"
+          jq -e 'has("backlog") and has("woke")' "$tmp/result.json"
+          cat "$tmp/result.json"
