@@ -1,0 +1,58 @@
+name: Worker candidate image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/worker-candidate.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: convertix-worker-candidate
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: eu-west-2
+      AWS_DEFAULT_REGION: eu-west-2
+      AWS_ROLE_ARN: arn:aws:iam::537390611023:role/Convertix-Worker-CandidateBuild
+      AWS_PAGER: ""
+      REGISTRY: 537390611023.dkr.ecr.eu-west-2.amazonaws.com
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build candidate without publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 --build-arg BUILD_REVISION="$GITHUB_SHA" -t "convertix-worker:candidate" services/worker
+          docker run --rm --entrypoint python convertix-worker:candidate -m compileall -q /app
+      - name: Publish uniquely tagged candidate (no deployment)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tokenfile=$(mktemp)
+          trap 'rm -f "$tokenfile"; docker logout "$REGISTRY" >/dev/null 2>&1 || true' EXIT
+          curl --fail --silent --show-error --retry 3 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value > "$tokenfile"
+          export AWS_WEB_IDENTITY_TOKEN_FILE="$tokenfile"
+          export AWS_ROLE_SESSION_NAME="convertix-candidate-${GITHUB_RUN_ID}"
+          tag="candidate-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          docker tag convertix-worker:candidate "$REGISTRY/convertix-worker:$tag"
+          docker push "$REGISTRY/convertix-worker:$tag"
+          digest=$(aws ecr describe-images --repository-name convertix-worker --image-ids "imageTag=$tag" --query 'imageDetails[0].imageDigest' --output text)
+          printf 'Candidate: `%s/convertix-worker@%s`\n' "$REGISTRY" "$digest" >> "$GITHUB_STEP_SUMMARY"
