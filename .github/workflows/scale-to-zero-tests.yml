@@ -1,0 +1,29 @@
+name: Scale-to-zero tests
+on:
+  pull_request:
+    paths:
+      - 'services/api/**'
+      - 'services/worker/**'
+      - 'infrastructure/scale-to-zero/**'
+      - '.github/workflows/scale-to-zero-tests.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_DEFAULT_REGION: eu-west-2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install boto3 pytest
+      - run: python -m pytest services/api -q
+      - run: python -m pytest infrastructure/scale-to-zero -q
+      - run: pip install -r services/worker/requirements.txt
+      - run: python -m pytest services/worker/test_scale_to_zero.py -q
+      - run: python -m compileall -q services/api services/worker infrastructure/scale-to-zero

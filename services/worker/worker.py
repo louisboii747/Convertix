@@ -5,6 +5,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
+from contextlib import contextmanager
+from urllib.request import Request, urlopen
 from pathlib import Path
 
 import boto3  # pyright: ignore[reportMissingImports]
@@ -1169,6 +1172,61 @@ def process_conversion(
     raise ValueError(f"Unsupported conversion: {source_format} -> {target_format}")
 
 
+def set_task_protection(enabled: bool) -> None:
+    # Off by default so the new image can be rolled out before the IAM change.
+    if os.environ.get("WORKER_SCALE_TO_ZERO") != "1":
+        return
+    endpoint = os.environ.get("ECS_AGENT_URI")
+    if not endpoint:
+        raise RuntimeError("ECS agent URI missing")
+    payload = {"ProtectionEnabled": enabled}
+    if enabled:
+        payload["ExpiresInMinutes"] = 60
+    request = Request(endpoint.rstrip("/") + "/task-protection/v1/state",
+                      data=json.dumps(payload).encode(), method="PUT",
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=5) as response:
+        data = json.load(response)
+    if data.get("protection", {}).get("ProtectionEnabled") is not enabled:
+        raise RuntimeError("ECS task protection not confirmed")
+
+
+@contextmanager
+def protected_poll():
+    # Acquire protection before receiving a job; failure must not consume work.
+    set_task_protection(True)
+    try:
+        yield
+    finally:
+        try:
+            set_task_protection(False)
+        except Exception as exc:
+            print(f"Could not release task protection: {exc}", file=sys.stderr, flush=True)
+
+
+@contextmanager
+def message_lease(sqs, receipt_handle):
+    # Keep the existing 15-minute retry window, but renew during long conversions.
+    stopped = threading.Event()
+
+    def renew():
+        while not stopped.wait(240):
+            try:
+                sqs.change_message_visibility(QueueUrl=QUEUE_URL,
+                    ReceiptHandle=receipt_handle, VisibilityTimeout=900)
+                set_task_protection(True)
+            except Exception as exc:
+                print(f"Could not renew conversion lease: {exc}", file=sys.stderr, flush=True)
+
+    thread = threading.Thread(target=renew, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stopped.set()
+        thread.join()
+
+
 def main() -> int:
     if not QUEUE_URL:
         print(
@@ -1211,143 +1269,159 @@ def main() -> int:
 
     while not shutdown_requested:
         try:
-            response = sqs.receive_message(
-                QueueUrl=QUEUE_URL,
-                MaxNumberOfMessages=1,
-                WaitTimeSeconds=20,
-                VisibilityTimeout=900,
-            )
+            with protected_poll():
+                if shutdown_requested:
+                    break
+                try:
+                    response = sqs.receive_message(
+                        QueueUrl=QUEUE_URL,
+                        MaxNumberOfMessages=1,
+                        WaitTimeSeconds=20,
+                        VisibilityTimeout=900,
+                    )
 
-        except (BotoCoreError, ClientError) as exc:
-            print(
-                f"Failed to receive SQS message: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
+                except (BotoCoreError, ClientError) as exc:
+                    print(
+                        f"Failed to receive SQS message: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-            if shutdown_requested:
-                break
+                    if shutdown_requested:
+                        break
 
-            time.sleep(5)
-            continue
+                    time.sleep(5)
+                    continue
 
-        messages = response.get("Messages", [])
+                messages = response.get("Messages", [])
 
-        if not messages:
-            print(
-                "No jobs available. Continuing to poll.",
-                flush=True,
-            )
-            continue
+                if not messages:
+                    print(
+                        "No jobs available. Continuing to poll.",
+                        flush=True,
+                    )
+                    continue
 
-        message = messages[0]
-        message_id = message.get("MessageId", "unknown")
-        conversion_id = None
+                message = messages[0]
+                if shutdown_requested:
+                    try:
+                        sqs.change_message_visibility(QueueUrl=QUEUE_URL,
+                            ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=0)
+                    except (BotoCoreError, ClientError):
+                        pass  # The message will become visible again when its lease expires.
+                    break
+                message_id = message.get("MessageId", "unknown")
+                conversion_id = None
 
-        try:
-            body = json.loads(message["Body"])
+                try:
+                    body = json.loads(message["Body"])
 
-            conversion_id = body.get("conversion_id")
-            compression_level = body.get("compression_level")
-            source_format = body.get("source_format")
-            target_format = body.get("target_format")
-            input_key = body.get("input_key")
-            input_keys = body.get("input_keys")
+                    conversion_id = body.get("conversion_id")
+                    compression_level = body.get("compression_level")
+                    source_format = body.get("source_format")
+                    target_format = body.get("target_format")
+                    input_key = body.get("input_key")
+                    input_keys = body.get("input_keys")
 
-            required_fields = {
-                "conversion_id": conversion_id,
-                "source_format": source_format,
-                "target_format": target_format,
-            }
+                    required_fields = {
+                        "conversion_id": conversion_id,
+                        "source_format": source_format,
+                        "target_format": target_format,
+                    }
 
-            missing = [name for name, value in required_fields.items() if not value]
+                    missing = [name for name, value in required_fields.items() if not value]
 
-            if not input_key and not input_keys:
-                missing.append("input_key or input_keys")
+                    if not input_key and not input_keys:
+                        missing.append("input_key or input_keys")
 
-            if missing:
-                raise ValueError(f"Missing required job fields: {', '.join(missing)}")
+                    if missing:
+                        raise ValueError(f"Missing required job fields: {', '.join(missing)}")
 
-            print(
-                (
-                    f"Received conversion job "
-                    f"{conversion_id}: "
-                    f"{source_format} -> {target_format} "
-                    f"(SQS message {message_id})"
-                ),
-                flush=True,
-            )
+                    print(
+                        (
+                            f"Received conversion job "
+                            f"{conversion_id}: "
+                            f"{source_format} -> {target_format} "
+                            f"(SQS message {message_id})"
+                        ),
+                        flush=True,
+                    )
 
-            output_key = process_conversion(
-                s3=s3,
-                conversion_id=conversion_id,
-                source_format=source_format,
-                target_format=target_format,
-                input_key=input_key,
-                compression_level=compression_level,
-                input_keys=input_keys,
-            )
+                    with message_lease(sqs, message["ReceiptHandle"]):
+                        output_key = process_conversion(
+                            s3=s3,
+                            conversion_id=conversion_id,
+                            source_format=source_format,
+                            target_format=target_format,
+                            input_key=input_key,
+                            compression_level=compression_level,
+                            input_keys=input_keys,
+                        )
+            
+                    clear_conversion_failure(s3, conversion_id)
 
-            clear_conversion_failure(s3, conversion_id)
+                    sqs.delete_message(
+                        QueueUrl=QUEUE_URL,
+                        ReceiptHandle=message["ReceiptHandle"],
+                    )
 
-            sqs.delete_message(
-                QueueUrl=QUEUE_URL,
-                ReceiptHandle=message["ReceiptHandle"],
-            )
+                    print(
+                        (
+                            f"Conversion completed successfully: "
+                            f"{conversion_id} "
+                            f"-> {output_key} "
+                            f"(SQS message {message_id})"
+                        ),
+                        flush=True,
+                    )
 
-            print(
-                (
-                    f"Conversion completed successfully: "
-                    f"{conversion_id} "
-                    f"-> {output_key} "
-                    f"(SQS message {message_id})"
-                ),
-                flush=True,
-            )
+                except json.JSONDecodeError:
+                    print(
+                        (
+                            f"Received SQS message {message_id} with invalid JSON. "
+                            "Leaving it in the queue."
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-        except json.JSONDecodeError:
-            print(
-                (
-                    f"Received SQS message {message_id} with invalid JSON. "
-                    "Leaving it in the queue."
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
+                except (
+                    BotoCoreError,
+                    ClientError,
+                    subprocess.SubprocessError,
+                    ValueError,
+                    RuntimeError,
+                ) as exc:
+                    if conversion_id:
+                        record_conversion_failure(s3, conversion_id, exc)
 
-        except (
-            BotoCoreError,
-            ClientError,
-            subprocess.SubprocessError,
-            ValueError,
-            RuntimeError,
-        ) as exc:
-            if conversion_id:
-                record_conversion_failure(s3, conversion_id, exc)
+                    print(
+                        (
+                            f"Conversion failed for SQS message "
+                            f"{message_id}: {exc}. "
+                            "Leaving message in queue for retry."
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
-            print(
-                (
-                    f"Conversion failed for SQS message "
-                    f"{message_id}: {exc}. "
-                    "Leaving message in queue for retry."
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
+                except Exception as exc:  # noqa: BLE001
+                    if conversion_id:
+                        record_conversion_failure(s3, conversion_id, exc)
 
-        except Exception as exc:  # noqa: BLE001
-            if conversion_id:
-                record_conversion_failure(s3, conversion_id, exc)
-
-            print(
-                (
-                    f"Unexpected error while processing SQS message "
-                    f"{message_id}: {exc}. "
-                    "Leaving message in queue for retry."
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
+                    print(
+                        (
+                            f"Unexpected error while processing SQS message "
+                            f"{message_id}: {exc}. "
+                            "Leaving message in queue for retry."
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        except Exception as exc:
+            print(f"Protected poll failed: {exc}", file=sys.stderr, flush=True)
+            if not shutdown_requested:
+                time.sleep(5)
 
     print(
         "Convertix worker shutting down cleanly.",

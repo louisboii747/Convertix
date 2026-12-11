@@ -197,6 +197,26 @@ def response(status_code, body):
     }
 
 
+
+def wake_worker_after_enqueue():
+    """Best-effort wake after durable enqueue; scheduled reconciliation is the fallback."""
+    cluster = os.environ.get("WORKER_ECS_CLUSTER")
+    service = os.environ.get("WORKER_ECS_SERVICE")
+    if not cluster or not service:
+        return
+    try:
+        ecs = boto3.client("ecs", region_name=AWS_REGION, config=Config(
+            connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 2}
+        ))
+        services = ecs.describe_services(cluster=cluster, services=[service]).get("services", [])
+        if len(services) != 1 or services[0].get("status") != "ACTIVE":
+            raise RuntimeError("Worker service unavailable")
+        if services[0]["desiredCount"] == 0:
+            ecs.update_service(cluster=cluster, service=service, desiredCount=1)
+    except Exception:
+        logger.exception("Worker wake failed; scheduled reconciler will retry queued work")
+
+
 def lambda_handler(event, context):
     method = event.get("requestContext", {}).get("http", {}).get("method")
 
@@ -692,6 +712,8 @@ def lambda_handler(event, context):
                     "error": "failed_to_queue_conversion",
                 },
             )
+
+        wake_worker_after_enqueue()
 
         logger.info(
             "Queued conversion %s as SQS message %s",
